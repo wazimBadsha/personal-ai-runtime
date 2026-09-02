@@ -1,0 +1,5 @@
+Command: python -m pytest -q
+
+Result:
+............                                                             [100%]
+12 passed

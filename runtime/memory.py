@@ -64,7 +64,7 @@ class MemoryStore:
     def put(self, record: MemoryRecord) -> str:
         record_id = record.record_id or self._id(record)
         content_hash = hashlib.sha256(record.content.encode()).hexdigest()
-        filename = self.vault_path / f"{record_id}-{self._slug(record.source)}.md"
+        filename = self.vault_path / f"{self._slug(record_id)}-{self._slug(record.source)}.md"
         temp = filename.with_suffix(".tmp")
 
         markdown = (

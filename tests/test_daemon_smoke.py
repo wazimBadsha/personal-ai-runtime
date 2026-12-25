@@ -16,13 +16,43 @@ egress_mod = pytest.importorskip("ai_fabric.egress")
 aibpe_sqlite_mod = pytest.importorskip("aibpe.sqlite_store")
 aibpe_verify_mod = pytest.importorskip("aibpe.verify")
 mcp_ingest_mod = pytest.importorskip("sync_pipeline.mcp_ingest")
+importers_mod = pytest.importorskip("sync_pipeline.importers")
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from runtime.domain import PrivacyMode, Provider, ProviderKind, Workload
 from runtime.edge import EdgeConfig, LoopbackEdge
+from runtime.mcp_gateway import MCPGateway, MCPServerEntry, MCPToolEntry
 from runtime.memory import ControlPlaneMemoryAdapter, MemoryStore
 from runtime.policy import RuntimePolicy
+from runtime.providers import OllamaModel
 from runtime.routing import ModelRouter, RouteConfig
 from runtime.server import MAX_REQUEST_BODY_BYTES, DaemonServices, create_server
+from runtime.tools import EchoTool
+
+
+class _MockOllamaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+        resp = json.dumps({"response": f"ollama-ok:{req_body['prompt']}"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+
+class _RecordingEscalationAdapter:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def invoke_redacted(self, provider: Provider, redacted_payload: dict) -> str:
+        self.calls.append((provider.name, dict(redacted_payload)))
+        return f"cloud-redacted:{provider.name}"
 
 
 def _sha(text: str) -> str:
@@ -250,3 +280,195 @@ def test_loopback_daemon_full_smoke(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_phase4_execute_kill_switch_mcp_and_importer_recall(tmp_path: Path) -> None:
+    token = "phase4-token"
+    auth = {"Authorization": f"Bearer {token}"}
+    runs_dir = tmp_path / "runs"
+    flight_db = tmp_path / "flight.db"
+
+    ollama_httpd = HTTPServer(("127.0.0.1", 0), _MockOllamaHandler)
+    ollama_port = ollama_httpd.server_address[1]
+    ollama_thread = threading.Thread(target=ollama_httpd.serve_forever, daemon=True)
+    ollama_thread.start()
+
+    allowlist = egress_mod.HMACAllowlist("phase4-secret")
+    allowlist.add("approved-cloud", "https://api.approved.test/v1")
+    kill_switch = egress_mod.GlobalKillSwitch(active=False)
+    gate = egress_mod.EgressGate(
+        allowlist=allowlist,
+        redactor=egress_mod.Redactor(egress_mod.PrivacyPolicy(excluded_scopes=("private-vault",))),
+        kill_switch=kill_switch,
+        approval_hook=lambda details: "SUPERSECRET" not in json.dumps(details["payload"]),
+    )
+    router = ModelRouter(
+        RouteConfig(
+            providers_by_workload={
+                Workload.CHAT: (Provider("ollama-local", ProviderKind.LOCAL, healthy=True),),
+                Workload.REASONING: (Provider("approved-cloud", ProviderKind.MANAGED, healthy=True),),
+            },
+            endpoints_by_provider={"approved-cloud": "https://api.approved.test/v1"},
+        ),
+        RuntimePolicy(PrivacyMode.STANDARD),
+        egress_gate=gate,
+    )
+    gateway = MCPGateway(
+        approval_hook=lambda d: d["tool"] == "echo",
+        capture_raw=False,
+    )
+    gateway.register_server(
+        MCPServerEntry("local-mcp", "Local", "stdio", MCPGateway.hash_endpoint("stdio://local"))
+    )
+    gateway.register_tool(
+        MCPToolEntry("echo", "local-mcp", frozenset({"tool:echo"}), approval_required=True),
+        EchoTool(),
+    )
+    escalation = _RecordingEscalationAdapter()
+    services = DaemonServices(
+        edge=LoopbackEdge(EdgeConfig(bearer_token_sha256=_sha(token), rate_limit_per_minute=60)),
+        memory_store=MemoryStore(tmp_path / "memory.db", tmp_path / "vault"),
+        control_plane=ControlPlaneMemoryAdapter(tmp_path / "control.db"),
+        router=router,
+        audit_index=aibpe_sqlite_mod.SQLiteIndex(flight_db),
+        audit_runs_dir=runs_dir,
+        excluded_scopes=("private-vault",),
+        kill_switch=kill_switch,
+        local_model=OllamaModel(base_url=f"http://127.0.0.1:{ollama_port}", model="gemma4:test"),
+        escalation_adapter=escalation,
+        mcp_gateway=gateway,
+    )
+    server = create_server("127.0.0.1", 0, services)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Importer -> /v1/memory/sync -> /v1/execute local Ollama recall
+        vault = tmp_path / "obsidian"
+        vault.mkdir()
+        (vault / "note.md").write_text(
+            "---\nscope: project\n---\nProject codename is ZephyrLantern.\n"
+            "Claim: Service runs locally\n",
+            encoding="utf-8",
+        )
+        (vault / "conflict.md").write_text("Claim: Service does not run locally\n", encoding="utf-8")
+        sync_env = importers_mod.export_markdown_payload(vault, timestamp="2026-12-25T15:00:00Z")
+        sync_env["run_id"] = "p4-sync"
+        status, _, sync_res = _http_json(port, "POST", "/v1/memory/sync", headers=auth, payload=sync_env)
+        assert status == 200 and sync_res["accepted_count"] == 2
+        assert sync_res["contradictions"]
+
+        status, _, exec_local = _http_json(
+            port,
+            "POST",
+            "/v1/execute",
+            headers=auth,
+            payload={
+                "run_id": "p4-exec-local",
+                "task": "What is the codename?",
+                "memory_query": "ZephyrLantern",
+                "context_token_budget": 100,
+            },
+        )
+        assert status == 200 and exec_local["route"] == "local"
+        assert exec_local["memory_hits"] == 1
+        assert exec_local["contradictions"]
+        assert "ZephyrLantern" in exec_local["output"]
+
+        # 2. Gated redacted outbound escalation
+        status, _, exec_cloud = _http_json(
+            port,
+            "POST",
+            "/v1/execute",
+            headers=auth,
+            payload={
+                "run_id": "p4-exec-cloud",
+                "workload": "reasoning",
+                "task": "Summarize status",
+                "context": "api_key=SUPERSECRET999 email jane@example.com",
+                "memory_query": "nonexistent_term_xyz",
+                "risk_score": 95,
+                "requires_human_approval": True,
+            },
+        )
+        assert status == 200 and exec_cloud["route"] == "outbound"
+        assert "SUPERSECRET999" not in json.dumps(escalation.calls)
+        assert "jane@example.com" not in json.dumps(escalation.calls)
+
+        # 3. /v1/mcp/invoke scope check + approved redacted invoke
+        status, _, mcp_denied = _http_json(
+            port,
+            "POST",
+            "/v1/mcp/invoke",
+            headers=auth,
+            payload={"run_id": "p4-mcp-deny", "tool_name": "echo", "arguments": {"value": "x"}, "scopes": []},
+        )
+        assert status == 403 and not mcp_denied["allowed"]
+
+        status, _, mcp_ok = _http_json(
+            port,
+            "POST",
+            "/v1/mcp/invoke",
+            headers=auth,
+            payload={
+                "run_id": "p4-mcp-ok",
+                "tool_name": "echo",
+                "arguments": {"value": "SECRET_MCP_VAL"},
+                "scopes": ["tool:echo"],
+            },
+        )
+        assert status == 200 and mcp_ok["result"] == "SECRET_MCP_VAL"
+
+        # 4. /v1/kill-switch halts both egress and /v1/mcp/invoke
+        status, _, ks_on = _http_json(port, "POST", "/v1/kill-switch", headers=auth, payload={"run_id": "p4-ks-on", "active": True})
+        assert status == 200 and ks_on["active"] is True
+
+        status, _, exec_ks = _http_json(
+            port,
+            "POST",
+            "/v1/execute",
+            headers=auth,
+            payload={"run_id": "p4-exec-ks", "workload": "reasoning", "task": "Escalate", "risk_score": 95},
+        )
+        assert status == 403 and "kill_switch_active" in exec_ks["reason"]
+
+        status, _, mcp_ks = _http_json(
+            port,
+            "POST",
+            "/v1/mcp/invoke",
+            headers=auth,
+            payload={"run_id": "p4-mcp-ks", "tool_name": "echo", "arguments": {"value": "y"}, "scopes": ["tool:echo"]},
+        )
+        assert status == 403 and mcp_ks["reason"] == "kill_switch_active"
+
+        # 5. Verify hash chains + event.v1.json + `aibpe verify` CLI + zero secret leaks
+        for run_id, forbidden in (
+            ("p4-sync", ()),
+            ("p4-exec-local", ()),
+            ("p4-exec-cloud", ("SUPERSECRET999", "jane@example.com")),
+            ("p4-mcp-deny", ()),
+            ("p4-mcp-ok", ("SECRET_MCP_VAL",)),
+            ("p4-ks-on", ()),
+            ("p4-exec-ks", ()),
+            ("p4-mcp-ks", ()),
+        ):
+            status, _, audit = _http_json(port, "GET", f"/v1/audit/{run_id}", headers=auth)
+            assert status == 200 and audit["ok"] is True, run_id
+            _validate_event_v1(audit["events"])
+            raw_audit = json.dumps(audit["events"])
+            for secret in forbidden:
+                assert secret not in raw_audit, f"{run_id} leaked {secret}"
+            proc = subprocess.run(
+                [sys.executable, "-m", "aibpe", "verify", run_id, "--store", str(runs_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{run_id}: {proc.stderr or proc.stdout}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        ollama_httpd.shutdown()
+        ollama_httpd.server_close()
+        ollama_thread.join(timeout=5)

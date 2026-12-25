@@ -17,11 +17,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .config import DaemonConfig
-from .domain import ModelRequest, PrivacyMode, Provider, ProviderKind, Workload
+from .domain import (
+    ExecutionContext,
+    MemoryRecord,
+    ModelRequest,
+    PrivacyMode,
+    Provider,
+    ProviderKind,
+    Workload,
+)
 from .edge import AuthError, LoopbackEdge, RateLimitError
 from .memory import ControlPlaneMemoryAdapter, MemoryStore
 from .orchestrator import Orchestrator
 from .policy import RuntimePolicy
+from .providers.ollama import EscalationAdapter, OllamaError
 from .routing import ModelRouter, RouteConfig, RoutingError
 
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -42,6 +51,10 @@ class DaemonServices:
     recorder_factory: Callable[[str], Any] | None = None
     sync_ingestor: Callable[..., dict[str, Any]] | None = None
     chain_verifier: Callable[[list[dict[str, Any]]], tuple[bool, str]] | None = None
+    local_model: Any | None = None
+    escalation_adapter: EscalationAdapter | None = None
+    mcp_gateway: Any | None = None
+    default_context_token_budget: int = 500
     extra_metadata: dict[str, Any] = field(default_factory=dict)
 
     def _new_recorder(self, run_id: str) -> Any | None:
@@ -113,6 +126,33 @@ class DaemonServices:
         try:
             result = self._sync_ingest(body, _audit_sink)
             result["run_id"] = run_id
+            if self.memory_store is not None and not result.get("replayed"):
+                records = body.get("records", ())
+                if isinstance(records, list):
+                    for rec in records:
+                        if not isinstance(rec, Mapping):
+                            continue
+                        content = rec.get("content")
+                        sensitivity = str(rec.get("sensitivity", ""))
+                        state = str(rec.get("state", "new"))
+                        scope = str(rec.get("scope", ""))
+                        if (
+                            not isinstance(content, str)
+                            or not content.strip()
+                            or sensitivity == "secret"
+                            or state in {"quarantined", "rejected"}
+                            or scope in self.excluded_scopes
+                            or "[REDACTED-SECRET]" in content
+                        ):
+                            continue
+                        self.memory_store.put(
+                            MemoryRecord(
+                                record_id=str(rec.get("record_id") or "") or None,
+                                source=str(body.get("connector", {}).get("id", "mcp")),
+                                provenance=str(rec.get("provenance") or rec.get("platform_identity") or "mcp-sync"),
+                                content=content,
+                            )
+                        )
             return result
         finally:
             self._persist_recorder(recorder)
@@ -221,6 +261,283 @@ class DaemonServices:
                             "reason": str(exc),
                         }
                     )
+            finally:
+                if self.router.egress_gate is not None and previous_emitter is not None:
+                    self.router.egress_gate.audit_emitter = previous_emitter
+                if recorder is not None and hasattr(recorder, "save"):
+                    recorder.save()
+
+        return int(status_code), response_body
+
+    def _is_kill_switch_active(self) -> bool:
+        if self.kill_switch is not None and hasattr(self.kill_switch, "is_active"):
+            return bool(self.kill_switch.is_active())
+        return bool(self.extra_metadata.get("kill_switch_active", False))
+
+    def handle_kill_switch(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        run_id = str(body.get("run_id") or f"ks-{uuid.uuid4().hex}")
+        action = str(body.get("action", "")).lower()
+        if "active" in body:
+            if not isinstance(body["active"], bool):
+                raise ValueError("active must be a boolean")
+            target_state: bool | None = body["active"]
+            action = "activate" if target_state else "deactivate"
+        elif action == "activate":
+            target_state = True
+        elif action == "deactivate":
+            target_state = False
+        elif action in {"", "status"}:
+            action = "status"
+            target_state = None
+        else:
+            raise ValueError("action must be 'activate', 'deactivate', or 'status'")
+
+        if target_state is not None:
+            if self.kill_switch is not None:
+                if hasattr(self.kill_switch, "set_active"):
+                    self.kill_switch.set_active(target_state)
+                elif target_state and hasattr(self.kill_switch, "activate"):
+                    self.kill_switch.activate()
+                elif not target_state and hasattr(self.kill_switch, "deactivate"):
+                    self.kill_switch.deactivate()
+            self.extra_metadata["kill_switch_active"] = target_state
+
+        active = self._is_kill_switch_active()
+        recorder = self._new_recorder(run_id)
+        if recorder is not None:
+            orchestrator = Orchestrator(audit_recorder=recorder, audit_index=self.audit_index)
+            orchestrator.record_event("run.started", {"endpoint": "/v1/kill-switch"})
+            orchestrator.record_event(
+                "policy.decision",
+                {"control": "kill_switch", "action": action, "active": active},
+            )
+            orchestrator.record_event("run.completed", {"status": "completed"})
+            self._persist_recorder(recorder)
+
+        return HTTPStatus.OK, {"ok": True, "run_id": run_id, "action": action, "active": active}
+
+    def handle_mcp_invoke(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.mcp_gateway is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "mcp_gateway_unavailable"}
+
+        tool_name = body.get("tool_name")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError("tool_name must be a non-empty string")
+        arguments = body.get("arguments", {})
+        if not isinstance(arguments, Mapping):
+            raise TypeError("arguments must be an object")
+        raw_scopes = body.get("scopes", [])
+        if not isinstance(raw_scopes, list) or not all(isinstance(s, str) for s in raw_scopes):
+            raise ValueError("scopes must be a list of strings")
+        run_id = str(body.get("run_id") or f"mcp-{uuid.uuid4().hex}")
+        job_id = str(body.get("job_id") or run_id)
+
+        recorder = self._new_recorder(run_id)
+        orchestrator = Orchestrator(audit_recorder=recorder, audit_index=self.audit_index)
+        orchestrator.record_event("run.started", {"endpoint": "/v1/mcp/invoke", "tool": tool_name})
+
+        if self._is_kill_switch_active():
+            orchestrator.record_event(
+                "policy.decision",
+                {"control": "kill_switch", "allowed": False, "tool": tool_name, "reason": "kill_switch_active"},
+            )
+            orchestrator.record_event("run.completed", {"status": "blocked"})
+            self._persist_recorder(recorder)
+            return HTTPStatus.FORBIDDEN, {
+                "run_id": run_id,
+                "allowed": False,
+                "reason": "kill_switch_active",
+            }
+
+        mcp_lock = self.extra_metadata.setdefault("_mcp_lock", threading.Lock())
+        status_code = HTTPStatus.OK
+        response_body: dict[str, Any] = {}
+        with mcp_lock:
+            prev_sink = getattr(self.mcp_gateway, "audit_sink", None)
+            prev_raw = getattr(self.mcp_gateway, "capture_raw", False)
+            self.mcp_gateway.audit_sink = lambda et, payload, prod: orchestrator.record_event(
+                et, payload, producer=prod
+            )
+            self.mcp_gateway.capture_raw = False
+            try:
+                result = self.mcp_gateway.invoke(
+                    tool_name,
+                    dict(arguments),
+                    ExecutionContext(job_id=job_id, scopes=set(raw_scopes)),
+                )
+                response_body = {"run_id": run_id, "allowed": True, "tool": tool_name, "result": result}
+                orchestrator.record_event("run.completed", {"status": "completed"})
+            except PermissionError as exc:
+                status_code = HTTPStatus.FORBIDDEN
+                response_body = {"run_id": run_id, "allowed": False, "tool": tool_name, "reason": str(exc)}
+                orchestrator.record_event("run.completed", {"status": "blocked"})
+            except KeyError as exc:
+                status_code = HTTPStatus.NOT_FOUND
+                response_body = {"run_id": run_id, "error": str(exc)}
+                orchestrator.record_event("run.completed", {"status": "failed"})
+            finally:
+                self.mcp_gateway.audit_sink = prev_sink
+                self.mcp_gateway.capture_raw = prev_raw
+                self._persist_recorder(recorder)
+        return int(status_code), response_body
+
+    def handle_execute(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.router is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "router_unavailable"}
+
+        task = body.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("task must be a non-empty string")
+        workload = Workload(str(body.get("workload", Workload.CHAT.value)))
+        run_id = str(body.get("run_id") or f"exec-{uuid.uuid4().hex}")
+        user_context = str(body.get("context", ""))
+        memory_query = str(body.get("memory_query", task))
+        extra_payload = body.get("payload")
+        if extra_payload is not None and not isinstance(extra_payload, Mapping):
+            raise ValueError("payload must be an object")
+        risk_score = float(body.get("risk_score", 0.0))
+        complexity = float(body.get("complexity", 0.0))
+        scope = str(body["scope"]) if body.get("scope") is not None else None
+        requires_approval = bool(body.get("requires_human_approval", False))
+        force_escalation = bool(body.get("force_escalation", False))
+        task_type = str(body.get("task_type", "general"))
+        token_budget = int(body.get("context_token_budget", self.default_context_token_budget))
+        if token_budget < 0:
+            raise ValueError("context_token_budget must be non-negative")
+        max_context_chars = token_budget * 4
+
+        memory_matches: list[dict[str, Any]] = []
+        if self.memory_store is not None and memory_query.strip():
+            memory_matches = [
+                {
+                    "record_id": rec.record_id,
+                    "source": rec.source,
+                    "content": rec.content,
+                }
+                for rec in sorted(self.memory_store.search(memory_query, limit=10), key=lambda r: r.record_id or "")
+            ]
+
+        contradictions: list[dict[str, Any]] = []
+        if self.control_plane is not None:
+            try:
+                contradictions = self.control_plane.detect_contradictions(scope=scope)
+            except ModuleNotFoundError:
+                contradictions = []
+
+        context_parts: list[str] = []
+        if user_context:
+            context_parts.append(user_context)
+        for item in memory_matches:
+            context_parts.append(f"[{item['source']}] {item['content']}")
+        full_context = "\n".join(context_parts)
+        truncated = len(full_context) > max_context_chars
+        bounded_context = full_context[:max_context_chars]
+
+        recorder = self._new_recorder(run_id)
+        orchestrator = Orchestrator(audit_recorder=recorder, audit_index=self.audit_index)
+        previous_emitter = getattr(self.router.egress_gate, "audit_emitter", None)
+        route_lock = self.extra_metadata.setdefault("_route_lock", threading.Lock())
+        status_code = HTTPStatus.OK
+        response_body: dict[str, Any] = {}
+
+        with route_lock:
+            if self.router.egress_gate is not None:
+                egress_mod = importlib.import_module("ai_fabric.egress")
+                self.router.egress_gate.audit_emitter = egress_mod.FlightRecorderAuditEmitter(
+                    orchestrator.egress_audit_sink()
+                )
+            try:
+                def _exec_job() -> str:
+                    orchestrator.record_event(
+                        "memory.read",
+                        {
+                            "hit_count": len(memory_matches),
+                            "contradiction_count": len(contradictions),
+                            "scope_set": scope is not None,
+                        },
+                    )
+                    orchestrator.record_event(
+                        "context.retrieved",
+                        {
+                            "context_chars": len(bounded_context),
+                            "token_budget": token_budget,
+                            "truncated": truncated,
+                        },
+                    )
+                    decision = self.router.resolve_with_egress(
+                        ModelRequest(workload=workload, payload=task),
+                        run_id=run_id,
+                        context=bounded_context,
+                        extra_payload=extra_payload,
+                        risk_score=risk_score,
+                        complexity=complexity,
+                        task_type=task_type,
+                        scope=scope,
+                        force_escalation=force_escalation,
+                        requires_human_approval=requires_approval,
+                    )
+                    if decision.route == "local":
+                        if self.local_model is None:
+                            raise RuntimeError("local_model_unavailable")
+                        prompt = f"Context:\n{bounded_context}\n\nTask:\n{task}" if bounded_context else task
+                        orchestrator.record_event(
+                            "model.requested",
+                            {"provider": decision.provider.name, "route": "local", "prompt_chars": len(prompt)},
+                        )
+                        output = self.local_model.generate(ModelRequest(workload=workload, payload=prompt))
+                    else:
+                        if self.escalation_adapter is None:
+                            raise RuntimeError("escalation_adapter_unavailable")
+                        orchestrator.record_event(
+                            "model.requested",
+                            {"provider": decision.provider.name, "route": "outbound", "redacted": True},
+                        )
+                        output = self.escalation_adapter.invoke_redacted(
+                            decision.provider,
+                            decision.sanitized_payload,
+                        )
+                    orchestrator.record_event(
+                        "model.response",
+                        {"provider": decision.provider.name, "route": decision.route, "output_chars": len(output)},
+                    )
+                    orchestrator.record_event(
+                        "model.final",
+                        {"provider": decision.provider.name, "route": decision.route, "status": "ok"},
+                    )
+                    response_body.update(
+                        {
+                            "run_id": run_id,
+                            "allowed": True,
+                            "provider": decision.provider.name,
+                            "route": decision.route,
+                            "reason": decision.reason,
+                            "approval": decision.approval,
+                            "redactions": decision.redactions,
+                            "memory_hits": len(memory_matches),
+                            "contradictions": contradictions,
+                            "context_truncated": truncated,
+                            "output": output,
+                        }
+                    )
+                    return output
+
+                try:
+                    orchestrator.run([("execute", _exec_job)])
+                except RoutingError as exc:
+                    status_code = HTTPStatus.FORBIDDEN
+                    response_body = {
+                        "run_id": run_id,
+                        "allowed": False,
+                        "route": "blocked",
+                        "reason": str(exc),
+                        "contradictions": contradictions,
+                    }
+                except OllamaError as exc:
+                    status_code = HTTPStatus.BAD_GATEWAY
+                    response_body = {"run_id": run_id, "error": str(exc)}
+                except RuntimeError as exc:
+                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                    response_body = {"run_id": run_id, "error": str(exc)}
             finally:
                 if self.router.egress_gate is not None and previous_emitter is not None:
                     self.router.egress_gate.audit_emitter = previous_emitter
@@ -411,6 +728,21 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/v1/route":
                 status, result = server.services.handle_route(body)
+                self._send_json(status, result)
+                return
+
+            if parsed.path == "/v1/execute":
+                status, result = server.services.handle_execute(body)
+                self._send_json(status, result)
+                return
+
+            if parsed.path == "/v1/kill-switch":
+                status, result = server.services.handle_kill_switch(body)
+                self._send_json(status, result)
+                return
+
+            if parsed.path == "/v1/mcp/invoke":
+                status, result = server.services.handle_mcp_invoke(body)
                 self._send_json(status, result)
                 return
         except (ValueError, TypeError) as exc:

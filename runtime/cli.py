@@ -45,6 +45,7 @@ def main() -> None:
     execute.add_argument("--risk-score", type=float, default=0.0)
     execute.add_argument("--scope", default=None)
     execute.add_argument("--token-budget", type=int, default=500)
+    execute.add_argument("--timeout", type=float, default=180.0)
     execute.add_argument("--require-approval", action="store_true")
     execute.add_argument("--run-id", default=None)
     execute.add_argument("--config", default="config/edge.toml")
@@ -133,7 +134,7 @@ def main() -> None:
             method="POST",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
             print(resp.read().decode("utf-8"))
 
     elif args.command == "kill-switch":

@@ -111,7 +111,7 @@ def test_build_default_services_wires_ollama_with_env_and_explicit_overrides(tmp
     assert isinstance(default_svcs.local_model, OllamaModel)
     assert default_svcs.local_model.base_url == "http://127.0.0.1:11434"
     assert default_svcs.local_model.model == "qwen3-vl:4b"
-    assert default_svcs.local_model.timeout == 60.0
+    assert default_svcs.local_model.timeout == 180.0
 
     monkeypatch.setenv("PERSONAL_AI_RUNTIME_OLLAMA_URL", "http://localhost:11435")
     monkeypatch.setenv("PERSONAL_AI_RUNTIME_OLLAMA_MODEL", "gemma4:env")

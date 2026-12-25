@@ -827,7 +827,7 @@ def build_default_services(
     kill_switch_active: bool = False,
     ollama_url: str | None = None,
     ollama_model: str | None = None,
-    ollama_timeout: float = 60.0,
+    ollama_timeout: float = 180.0,
 ) -> DaemonServices:
     """Wire default local-first services using optional sibling packages when installed."""
     resolved_ollama_url = ollama_url or os.environ.get("PERSONAL_AI_RUNTIME_OLLAMA_URL") or "http://127.0.0.1:11434"

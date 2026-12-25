@@ -1,0 +1,17 @@
+bind_host = "127.0.0.1"
+bind_port = 8000
+rate_limit_per_minute = 60
+
+# Set through the process environment only. Never commit a bearer token.
+bearer_token_env = "PERSONAL_AI_RUNTIME_EDGE_TOKEN"
+
+[public_exposure]
+enabled = false
+provider = "external-edge"
+required_controls = [
+  "oauth2-or-mtls",
+  "rate_limiting",
+  "ingress_allowlist",
+  "egress_allowlist",
+  "flight_recorder_audit",
+]

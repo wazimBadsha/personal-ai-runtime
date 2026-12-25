@@ -17,6 +17,9 @@ integration = [
   "aibpe>=0.2.0",
 ]
 
+[project.scripts]
+personal-ai-runtime = "runtime.cli:main"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

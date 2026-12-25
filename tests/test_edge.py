@@ -1,4 +1,5 @@
 import hashlib
+
 import pytest
 
 from runtime.edge import EdgeConfig, LoopbackEdge

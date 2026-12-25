@@ -6,10 +6,14 @@ import argparse
 import importlib
 import json
 import os
+import sqlite3
+import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 from .config import load_daemon_config
+from .providers.ollama import validate_loopback_url
 from .server import build_default_services, create_server
 
 
@@ -49,6 +53,13 @@ def main() -> None:
     kill_switch.add_argument("--run-id", default=None)
     kill_switch.add_argument("--config", default="config/edge.toml")
     kill_switch.add_argument("--url", default=None)
+
+    doctor = sub.add_parser("doctor")
+    doctor.add_argument("--config", default="config/edge.toml")
+    doctor.add_argument("--data-dir", default=".personal-ai-runtime")
+    doctor.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    doctor.add_argument("--run-id", default=None)
+    doctor.add_argument("--require-ollama", action="store_true")
 
     args = parser.parse_args()
 
@@ -133,6 +144,85 @@ def main() -> None:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             print(resp.read().decode("utf-8"))
+
+    elif args.command == "doctor":
+        report: dict[str, object] = {"ok": True}
+        failed = False
+
+        # 1. Config loopback safety + token presence (never log token value)
+        try:
+            cfg = load_daemon_config(args.config)
+            report["config"] = {
+                "ok": True,
+                "bind_host": cfg.bind_host,
+                "bind_port": cfg.bind_port,
+                "bearer_token_env": cfg.bearer_token_env,
+                "token_present": True,
+                "rate_limit_per_minute": cfg.rate_limit_per_minute,
+            }
+        except ValueError as exc:
+            failed = True
+            report["config"] = {"ok": False, "error": str(exc)}
+
+        # 2. Data directory + SQLite readability
+        data_dir = Path(args.data_dir)
+        db_checks: dict[str, object] = {}
+        data_dir_exists = data_dir.exists()
+        for name in ("memory.db", "control_plane.db", "flight_recorder.db"):
+            db_path = data_dir / name
+            if not db_path.exists():
+                db_checks[name] = {"exists": False, "ok": True}
+                continue
+            try:
+                with closing(sqlite3.connect(db_path)) as conn:
+                    tables = sorted(
+                        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    )
+                db_checks[name] = {"exists": True, "ok": True, "tables": tables}
+            except sqlite3.Error as exc:
+                failed = True
+                db_checks[name] = {"exists": True, "ok": False, "error": type(exc).__name__}
+        report["sqlite"] = {"data_dir_exists": data_dir_exists, "writable": os.access(data_dir if data_dir_exists else data_dir.parent, os.W_OK), "dbs": db_checks}
+
+        # 3. Optional Ollama loopback reachability
+        try:
+            base = validate_loopback_url(args.ollama_url)
+            try:
+                with urllib.request.urlopen(f"{base}/api/tags", timeout=2.0) as resp:
+                    ollama_ok = 200 <= resp.status < 300
+                report["ollama"] = {"loopback_valid": True, "reachable": ollama_ok}
+            except (urllib.error.URLError, TimeoutError, OSError):
+                report["ollama"] = {"loopback_valid": True, "reachable": False}
+                if args.require_ollama:
+                    failed = True
+        except ValueError as exc:
+            failed = True
+            report["ollama"] = {"loopback_valid": False, "reachable": False, "error": str(exc)}
+
+        # 4. Optional aibpe chain verification
+        flight_db = data_dir / "flight_recorder.db"
+        if args.run_id:
+            try:
+                sqlite_mod = importlib.import_module("aibpe.sqlite_store")
+                verify_mod = importlib.import_module("aibpe.verify")
+                index = sqlite_mod.SQLiteIndex(flight_db)
+                ok, msg = verify_mod.verify_chain(index.events_for_run(args.run_id))
+                report["aibpe"] = {"available": True, "run_id": args.run_id, "ok": ok, "message": msg}
+                if not ok:
+                    failed = True
+            except ModuleNotFoundError:
+                failed = True
+                report["aibpe"] = {"available": False, "ok": False, "error": "aibpe_not_installed"}
+        else:
+            try:
+                importlib.import_module("aibpe.verify")
+                report["aibpe"] = {"available": True, "ok": True}
+            except ModuleNotFoundError:
+                report["aibpe"] = {"available": False, "ok": True}
+
+        report["ok"] = not failed
+        print(json.dumps(report, indent=2, sort_keys=True))
+        raise SystemExit(0 if not failed else 1)
 
 
 if __name__ == "__main__":

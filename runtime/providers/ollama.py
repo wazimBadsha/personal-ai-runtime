@@ -89,6 +89,18 @@ class OllamaModel:
                 raise OllamaError("Ollama response missing 'response' text")
         return text
 
+    def embed(self, text: str, model: str | None = None) -> list[float]:
+        """Request an embedding vector from loopback Ollama /api/embeddings."""
+        payload = {"model": model or self.model, "prompt": text}
+        result = self._post_json("/api/embeddings", payload)
+        embedding = result.get("embedding")
+        if not isinstance(embedding, list) or not embedding:
+            raise OllamaError("Ollama response missing non-empty 'embedding' list")
+        try:
+            return [float(value) for value in embedding]
+        except (TypeError, ValueError) as exc:
+            raise OllamaError("Ollama embedding contains non-numeric values") from exc
+
 
 class EscalationAdapter(Protocol):
     """Pluggable external escalation interface receiving ONLY redacted resolve_with_egress() payloads."""

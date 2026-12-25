@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from runtime.domain import PrivacyMode, Provider, ProviderKind, Workload
 from runtime.edge import EdgeConfig, LoopbackEdge
 from runtime.mcp_gateway import MCPGateway, MCPServerEntry, MCPToolEntry
-from runtime.memory import ControlPlaneMemoryAdapter, MemoryStore
+from runtime.memory import ControlPlaneMemoryAdapter, HybridMemoryAdapter, MemoryStore
 from runtime.policy import RuntimePolicy
 from runtime.providers import OllamaModel
 from runtime.routing import ModelRouter, RouteConfig
@@ -35,10 +35,27 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
 
+    def do_GET(self) -> None:
+        if self.path == "/api/tags":
+            resp = json.dumps({"models": [{"name": "gemma4:test"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         req_body = json.loads(self.rfile.read(length).decode("utf-8"))
-        resp = json.dumps({"response": f"ollama-ok:{req_body['prompt']}"}).encode("utf-8")
+        if self.path == "/api/embeddings":
+            prompt = str(req_body.get("prompt", "")).lower()
+            vec = [1.0, 0.0, 0.0] if "zephyrlantern" in prompt or "lantern" in prompt else [0.0, 1.0, 0.0]
+            resp = json.dumps({"embedding": vec}).encode("utf-8")
+        else:
+            resp = json.dumps({"response": f"ollama-ok:{req_body['prompt']}"}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
@@ -127,6 +144,8 @@ def test_loopback_daemon_full_smoke(tmp_path: Path) -> None:
         edge=LoopbackEdge(EdgeConfig(bearer_token_sha256=_sha(token), rate_limit_per_minute=30)),
         memory_store=MemoryStore(tmp_path / "memory.db", tmp_path / "vault"),
         control_plane=ControlPlaneMemoryAdapter(tmp_path / "control.db"),
+        hybrid_retriever=HybridMemoryAdapter(tmp_path / "hybrid.db"),
+        embed_model="nomic-embed-text",
         router=router,
         audit_index=aibpe_sqlite_mod.SQLiteIndex(flight_db),
         audit_runs_dir=runs_dir,
@@ -329,6 +348,8 @@ def test_phase4_execute_kill_switch_mcp_and_importer_recall(tmp_path: Path) -> N
         edge=LoopbackEdge(EdgeConfig(bearer_token_sha256=_sha(token), rate_limit_per_minute=60)),
         memory_store=MemoryStore(tmp_path / "memory.db", tmp_path / "vault"),
         control_plane=ControlPlaneMemoryAdapter(tmp_path / "control.db"),
+        hybrid_retriever=HybridMemoryAdapter(tmp_path / "hybrid.db"),
+        embed_model="nomic-embed-text",
         router=router,
         audit_index=aibpe_sqlite_mod.SQLiteIndex(flight_db),
         audit_runs_dir=runs_dir,
@@ -353,10 +374,31 @@ def test_phase4_execute_kill_switch_mcp_and_importer_recall(tmp_path: Path) -> N
         )
         (vault / "conflict.md").write_text("Claim: Service does not run locally\n", encoding="utf-8")
         sync_env = importers_mod.export_markdown_payload(vault, timestamp="2026-12-25T15:00:00Z")
+        sync_env["records"].append(
+            {
+                "record_id": "expired-1",
+                "platform_identity": "expired.md",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "role": "user",
+                "content_hash": _sha("ZephyrLantern expired secret"),
+                "sensitivity": "project",
+                "state": "new",
+                "scope": "project",
+                "content": "ZephyrLantern expired cache",
+                "ttl_expires_at": "2026-01-02T00:00:00Z",
+            }
+        )
         sync_env["run_id"] = "p4-sync"
         status, _, sync_res = _http_json(port, "POST", "/v1/memory/sync", headers=auth, payload=sync_env)
-        assert status == 200 and sync_res["accepted_count"] == 2
+        assert status == 200 and sync_res["accepted_count"] == 3
         assert sync_res["contradictions"]
+
+        # Hybrid search recalls ZephyrLantern via vector+BM25 and excludes expired TTL record
+        status, _, search_res = _http_json(port, "GET", "/v1/memory/search?q=ZephyrLantern&scope=project", headers=auth)
+        assert status == 200 and search_res["mode"] == "hybrid"
+        hit_ids = [m["record_id"] for m in search_res["matches"]]
+        assert "expired-1" not in hit_ids
+        assert len(hit_ids) == 1
 
         status, _, exec_local = _http_json(
             port,
@@ -371,6 +413,7 @@ def test_phase4_execute_kill_switch_mcp_and_importer_recall(tmp_path: Path) -> N
             },
         )
         assert status == 200 and exec_local["route"] == "local"
+        assert exec_local["retrieval_mode"] == "hybrid"
         assert exec_local["memory_hits"] == 1
         assert exec_local["contradictions"]
         assert "ZephyrLantern" in exec_local["output"]

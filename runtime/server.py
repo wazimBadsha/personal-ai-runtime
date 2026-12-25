@@ -54,6 +54,8 @@ class DaemonServices:
     local_model: Any | None = None
     escalation_adapter: EscalationAdapter | None = None
     mcp_gateway: Any | None = None
+    hybrid_retriever: Any | None = None
+    embed_model: str | None = None
     default_context_token_budget: int = 500
     extra_metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -145,38 +147,92 @@ class DaemonServices:
                             or "[REDACTED-SECRET]" in content
                         ):
                             continue
+                        record_id = str(rec.get("record_id") or "") or None
+                        source_name = str(body.get("connector", {}).get("id", "mcp"))
                         self.memory_store.put(
                             MemoryRecord(
-                                record_id=str(rec.get("record_id") or "") or None,
-                                source=str(body.get("connector", {}).get("id", "mcp")),
+                                record_id=record_id,
+                                source=source_name,
                                 provenance=str(rec.get("provenance") or rec.get("platform_identity") or "mcp-sync"),
                                 content=content,
                             )
                         )
+                        if self.hybrid_retriever is not None and record_id:
+                            self.hybrid_retriever.upsert_document(
+                                record_id,
+                                content,
+                                source=source_name,
+                                scope=scope or "project",
+                                sensitivity=sensitivity or "project",
+                                pinned=bool(rec.get("pinned", False)),
+                                ttl_expires_at=rec.get("ttl_expires_at"),
+                                updated_at=str(rec.get("timestamp")) if rec.get("timestamp") else None,
+                            )
+                            if self.local_model is not None and hasattr(self.local_model, "embed"):
+                                try:
+                                    vec = self.local_model.embed(content, model=self.embed_model)
+                                    self.hybrid_retriever.upsert_embedding(
+                                        record_id,
+                                        self.embed_model or getattr(self.local_model, "model", "default"),
+                                        vec,
+                                    )
+                                except (OllamaError, OSError, ValueError):
+                                    pass
             return result
         finally:
             self._persist_recorder(recorder)
 
-    def handle_memory_search(self, query: str, limit: int) -> dict[str, Any]:
-        matches = []
+    def _retrieve_memory(
+        self,
+        query: str,
+        limit: int,
+        *,
+        scope: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str]:
+        if self.hybrid_retriever is not None and query.strip():
+            query_vector: list[float] | None = None
+            embed_model = self.embed_model or getattr(self.local_model, "model", None)
+            if self.local_model is not None and hasattr(self.local_model, "embed"):
+                try:
+                    query_vector = self.local_model.embed(query, model=embed_model)
+                except (OllamaError, OSError, ValueError):
+                    query_vector = None
+            allowed = (scope,) if scope else None
+            hits = self.hybrid_retriever.search(
+                query,
+                query_vector=query_vector,
+                model=embed_model,
+                allowed_scopes=allowed,
+                excluded_scopes=self.excluded_scopes,
+                blocked_sensitivities=("secret",),
+                limit=limit,
+            )
+            mode = "hybrid" if query_vector is not None and any(h.get("vector_rank") is not None for h in hits) else "fts5"
+            return hits, mode
         if self.memory_store is not None:
-            matches = [
+            hits = [
                 {
                     "record_id": rec.record_id,
                     "source": rec.source,
                     "provenance": rec.provenance,
                     "content": rec.content,
                 }
-                for rec in self.memory_store.search(query, limit=limit)
+                for rec in sorted(self.memory_store.search(query, limit=limit), key=lambda r: r.record_id or "")
             ]
+            return hits, "fts5"
+        return [], "none"
+
+    def handle_memory_search(self, query: str, limit: int, *, scope: str | None = None) -> dict[str, Any]:
+        matches, mode = self._retrieve_memory(query, limit, scope=scope)
         contradictions: list[dict[str, Any]] = []
         if self.control_plane is not None:
             try:
-                contradictions = self.control_plane.detect_contradictions()
+                contradictions = self.control_plane.detect_contradictions(scope=scope)
             except ModuleNotFoundError:
                 contradictions = []
         return {
             "query": query,
+            "mode": mode,
             "matches": matches,
             "contradictions": contradictions,
         }
@@ -406,16 +462,7 @@ class DaemonServices:
             raise ValueError("context_token_budget must be non-negative")
         max_context_chars = token_budget * 4
 
-        memory_matches: list[dict[str, Any]] = []
-        if self.memory_store is not None and memory_query.strip():
-            memory_matches = [
-                {
-                    "record_id": rec.record_id,
-                    "source": rec.source,
-                    "content": rec.content,
-                }
-                for rec in sorted(self.memory_store.search(memory_query, limit=10), key=lambda r: r.record_id or "")
-            ]
+        memory_matches, retrieval_mode = self._retrieve_memory(memory_query, 10, scope=scope)
 
         contradictions: list[dict[str, Any]] = []
         if self.control_plane is not None:
@@ -452,6 +499,7 @@ class DaemonServices:
                         "memory.read",
                         {
                             "hit_count": len(memory_matches),
+                            "retrieval_mode": retrieval_mode,
                             "contradiction_count": len(contradictions),
                             "scope_set": scope is not None,
                         },
@@ -514,6 +562,7 @@ class DaemonServices:
                             "approval": decision.approval,
                             "redactions": decision.redactions,
                             "memory_hits": len(memory_matches),
+                            "retrieval_mode": retrieval_mode,
                             "contradictions": contradictions,
                             "context_truncated": truncated,
                             "output": output,
@@ -693,6 +742,7 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/memory/search":
             params = parse_qs(parsed.query)
             query = params.get("q", [""])[0]
+            scope = params.get("scope", [None])[0]
             raw_limit = params.get("limit", ["10"])[0]
             try:
                 limit = int(raw_limit)
@@ -700,7 +750,7 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"})
                 return
             limit = max(1, min(100, limit))
-            self._send_json(HTTPStatus.OK, server.services.handle_memory_search(query, limit))
+            self._send_json(HTTPStatus.OK, server.services.handle_memory_search(query, limit, scope=scope))
             return
 
         match = _AUDIT_RUN_RE.match(parsed.path)

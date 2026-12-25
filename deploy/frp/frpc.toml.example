@@ -1,0 +1,22 @@
+# External-only frp client template (NEVER embed credentials here).
+# Keep personal-ai-runtime bound strictly to 127.0.0.1:8000.
+
+serverAddr = "relay.example.internal"
+serverPort = 7000
+
+auth.method = "token"
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/etc/frp/frp-auth.token"
+
+transport.tls.enable = true
+transport.tls.certFile = "/etc/frp/client.crt"
+transport.tls.keyFile = "/etc/frp/client.key"
+transport.tls.trustedCaFile = "/etc/frp/ca.crt"
+
+[[proxies]]
+name = "personal-ai-runtime-loopback"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8000
+remotePort = 18000
+# Require an upstream reverse proxy enforcing OAuth2/mTLS, rate limiting, and allowlists.

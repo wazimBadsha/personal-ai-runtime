@@ -1,0 +1,17 @@
+# External-only frp server template (mTLS + token auth required).
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+auth.method = "token"
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/etc/frp/frp-auth.token"
+
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp/server.crt"
+transport.tls.keyFile = "/etc/frp/server.key"
+transport.tls.trustedCaFile = "/etc/frp/ca.crt"
+
+# Allowlist only dedicated private tunnel ports; never expose 8000 directly to the public internet.
+allowPorts = [
+  { single = 18000 }
+]

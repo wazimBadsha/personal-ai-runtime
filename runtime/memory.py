@@ -282,3 +282,29 @@ class ControlPlaneMemoryAdapter:
             for row in self.list_claims(scope=scope)
         ]
         return finder(claims, threshold=threshold)
+
+
+class HybridMemoryAdapter:
+    """Optional zero-mandatory-dep adapter over badhusha-ai-os-memory's HybridRetriever."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        retriever: Any | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        if retriever is not None:
+            self._retriever = retriever
+        else:
+            hybrid_mod = importlib.import_module("sync_pipeline.hybrid_retrieval")
+            self._retriever = hybrid_mod.HybridRetriever(self.db_path)
+
+    def upsert_document(self, record_id: str, content: str, **kwargs: Any) -> None:
+        self._retriever.upsert_document(record_id, content, **kwargs)
+
+    def upsert_embedding(self, record_id: str, model: str, vector: list[float], **kwargs: Any) -> None:
+        self._retriever.upsert_embedding(record_id, model, vector, **kwargs)
+
+    def search(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        return self._retriever.search(query, **kwargs)

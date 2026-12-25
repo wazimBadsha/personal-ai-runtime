@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import socket
 import threading
@@ -30,7 +31,7 @@ from .edge import AuthError, LoopbackEdge, RateLimitError
 from .memory import ControlPlaneMemoryAdapter, MemoryStore
 from .orchestrator import Orchestrator
 from .policy import RuntimePolicy
-from .providers.ollama import EscalationAdapter, OllamaError
+from .providers.ollama import EscalationAdapter, OllamaError, OllamaModel
 from .routing import ModelRouter, RouteConfig, RoutingError
 
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -824,8 +825,19 @@ def build_default_services(
     approved_providers: Mapping[str, str] | None = None,
     approval_hook: Callable[[Mapping[str, Any]], bool] | None = None,
     kill_switch_active: bool = False,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
+    ollama_timeout: float = 60.0,
 ) -> DaemonServices:
     """Wire default local-first services using optional sibling packages when installed."""
+    resolved_ollama_url = ollama_url or os.environ.get("PERSONAL_AI_RUNTIME_OLLAMA_URL") or "http://127.0.0.1:11434"
+    resolved_ollama_model = ollama_model or os.environ.get("PERSONAL_AI_RUNTIME_OLLAMA_MODEL") or "qwen3-vl:4b"
+    local_model = OllamaModel(
+        base_url=resolved_ollama_url,
+        model=resolved_ollama_model,
+        timeout=ollama_timeout,
+    )
+
     base = Path(data_dir)
     base.mkdir(parents=True, exist_ok=True)
     memory_store = MemoryStore(base / "memory.db", base / "vault")
@@ -893,4 +905,5 @@ def build_default_services(
         policy_mode=PrivacyMode.STANDARD.value,
         excluded_scopes=excluded_scopes,
         kill_switch=kill_switch,
+        local_model=local_model,
     )

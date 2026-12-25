@@ -25,6 +25,8 @@ def main() -> None:
     serve.add_argument("--config", default="config/edge.toml")
     serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--data-dir", default=".personal-ai-runtime")
+    serve.add_argument("--ollama-url", default=None, help="Loopback Ollama URL (env: PERSONAL_AI_RUNTIME_OLLAMA_URL, default: http://127.0.0.1:11434)")
+    serve.add_argument("--ollama-model", default=None, help="Ollama model name (env: PERSONAL_AI_RUNTIME_OLLAMA_MODEL, default: qwen3-vl:4b)")
 
     sync = sub.add_parser("sync")
     sync.add_argument("--payload", required=True)
@@ -66,7 +68,12 @@ def main() -> None:
     if args.command == "serve":
         cfg = load_daemon_config(args.config)
         port = cfg.bind_port if args.port is None else args.port
-        services = build_default_services(cfg, data_dir=args.data_dir)
+        services = build_default_services(
+            cfg,
+            data_dir=args.data_dir,
+            ollama_url=args.ollama_url,
+            ollama_model=args.ollama_model,
+        )
         server = create_server(cfg.bind_host, port, services)
         print(json.dumps({"listening": f"http://{cfg.bind_host}:{server.server_address[1]}"}, sort_keys=True))
         try:

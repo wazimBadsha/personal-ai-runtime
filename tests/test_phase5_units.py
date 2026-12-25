@@ -90,3 +90,42 @@ def test_ollama_embed_and_doctor_cli(tmp_path: Path) -> None:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def test_build_default_services_wires_ollama_with_env_and_explicit_overrides(tmp_path: Path, monkeypatch) -> None:
+    from runtime.config import DaemonConfig
+    from runtime.edge import EdgeConfig
+    from runtime.server import build_default_services
+
+    cfg = DaemonConfig(
+        bind_host="127.0.0.1",
+        bind_port=8000,
+        rate_limit_per_minute=60,
+        bearer_token_env="TEST_TOK",
+        edge=EdgeConfig(bind_host="127.0.0.1", bearer_token_sha256="a" * 64),
+    )
+
+    monkeypatch.delenv("PERSONAL_AI_RUNTIME_OLLAMA_URL", raising=False)
+    monkeypatch.delenv("PERSONAL_AI_RUNTIME_OLLAMA_MODEL", raising=False)
+    default_svcs = build_default_services(cfg, data_dir=tmp_path / "d1")
+    assert isinstance(default_svcs.local_model, OllamaModel)
+    assert default_svcs.local_model.base_url == "http://127.0.0.1:11434"
+    assert default_svcs.local_model.model == "qwen3-vl:4b"
+    assert default_svcs.local_model.timeout == 60.0
+
+    monkeypatch.setenv("PERSONAL_AI_RUNTIME_OLLAMA_URL", "http://localhost:11435")
+    monkeypatch.setenv("PERSONAL_AI_RUNTIME_OLLAMA_MODEL", "gemma4:env")
+    env_svcs = build_default_services(cfg, data_dir=tmp_path / "d2")
+    assert env_svcs.local_model.base_url == "http://localhost:11435"
+    assert env_svcs.local_model.model == "gemma4:env"
+
+    cli_svcs = build_default_services(
+        cfg,
+        data_dir=tmp_path / "d3",
+        ollama_url="http://127.0.0.1:11436",
+        ollama_model="qwen3:cli",
+        ollama_timeout=15.0,
+    )
+    assert cli_svcs.local_model.base_url == "http://127.0.0.1:11436"
+    assert cli_svcs.local_model.model == "qwen3:cli"
+    assert cli_svcs.local_model.timeout == 15.0

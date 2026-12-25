@@ -10,7 +10,12 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+integration = [
+  "local-reasoning-fabric>=0.1.0",
+  "badhusha-ai-os-memory>=0.1.0",
+  "aibpe>=0.2.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

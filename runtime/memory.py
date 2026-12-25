@@ -1,11 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
+import importlib.util
 import re
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from .domain import MemoryRecord
+
+
+def escape_fts5_query(query: str) -> str:
+    """Quote whitespace-delimited terms so untrusted input cannot inject FTS5 operators."""
+    tokens = [token for token in query.split() if token]
+    return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
 class MemoryStore:
@@ -22,7 +33,7 @@ class MemoryStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memory (
@@ -65,7 +76,7 @@ class MemoryStore:
         temp.write_text(markdown, encoding="utf-8")
         temp.replace(filename)
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO memory(record_id, source, provenance, content, content_hash)
@@ -86,7 +97,10 @@ class MemoryStore:
         return record_id
 
     def search(self, query: str, limit: int = 10) -> list[MemoryRecord]:
-        with self._connect() as conn:
+        safe_query = escape_fts5_query(query)
+        if not safe_query:
+            return []
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT m.record_id, m.source, m.provenance, m.content
@@ -95,7 +109,7 @@ class MemoryStore:
                 WHERE memory_fts MATCH ?
                 LIMIT ?
                 """,
-                (query, limit),
+                (safe_query, limit),
             ).fetchall()
         return [
             MemoryRecord(
@@ -106,3 +120,165 @@ class MemoryStore:
             )
             for row in rows
         ]
+
+
+def _default_control_plane_migration() -> Path:
+    spec = importlib.util.find_spec("sync_pipeline")
+    if spec is not None and spec.submodule_search_locations:
+        for location in spec.submodule_search_locations:
+            candidate = Path(location) / "migrations" / "001_mvp_control_plane.sql"
+            if candidate.exists():
+                return candidate
+    raise FileNotFoundError(
+        "could not locate sync_pipeline/migrations/001_mvp_control_plane.sql; "
+        "pass migration_sql_path or install badhusha-ai-os-memory"
+    )
+
+
+class ControlPlaneMemoryAdapter:
+    """Optional adapter over badhusha-ai-os-memory's SQLite control plane.
+
+    Keeps personal-ai-runtime free of mandatory cross-repo imports while
+    enabling full schema-backed memory ingestion, claim storage, and
+    contradiction checks when badhusha-ai-os-memory is installed or injected.
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        migration_sql_path: str | Path | None = None,
+        contradiction_finder: Callable[[list[Any], float], list[dict[str, Any]]] | None = None,
+        claim_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        sql_path = Path(migration_sql_path) if migration_sql_path is not None else _default_control_plane_migration()
+        migration_sql = sql_path.read_text(encoding="utf-8")
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(migration_sql)
+        self._contradiction_finder = contradiction_finder
+        self._claim_factory = claim_factory
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def record_memory(
+        self,
+        *,
+        record_id: str,
+        canonical_id: str,
+        scope: str,
+        kind: str,
+        sensitivity: str,
+        status: str,
+        content_hash: str,
+        timestamp: str,
+        source_id: str | None = None,
+    ) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO memory_record (
+                    id, canonical_id, scope, kind, sensitivity, status,
+                    content_hash, source_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    canonical_id=excluded.canonical_id,
+                    scope=excluded.scope,
+                    kind=excluded.kind,
+                    sensitivity=excluded.sensitivity,
+                    status=excluded.status,
+                    content_hash=excluded.content_hash,
+                    source_id=excluded.source_id,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    record_id,
+                    canonical_id,
+                    scope,
+                    kind,
+                    sensitivity,
+                    status,
+                    content_hash,
+                    source_id,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+
+    def get_memory(self, record_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_record WHERE id = ?",
+                (record_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_claim(
+        self,
+        *,
+        claim_id: str,
+        statement: str,
+        scope: str = "global",
+        status: str = "supported",
+        confidence: float = 1.0,
+        evidence_count: int = 0,
+    ) -> str:
+        content_hash = hashlib.sha256(f"{scope}\0{statement}".encode()).hexdigest()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO claim (
+                    id, statement, scope, status, confidence, evidence_count, content_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    statement=excluded.statement,
+                    scope=excluded.scope,
+                    status=excluded.status,
+                    confidence=excluded.confidence,
+                    evidence_count=excluded.evidence_count,
+                    content_hash=excluded.content_hash
+                """,
+                (claim_id, statement, scope, status, confidence, evidence_count, content_hash),
+            )
+        return content_hash
+
+    def list_claims(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if scope is None:
+                rows = conn.execute("SELECT * FROM claim ORDER BY id ASC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM claim WHERE scope = ? ORDER BY id ASC",
+                    (scope,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def detect_contradictions(
+        self,
+        *,
+        scope: str | None = None,
+        threshold: float = 0.30,
+    ) -> list[dict[str, Any]]:
+        finder = self._contradiction_finder
+        claim_factory = self._claim_factory
+        if finder is None or claim_factory is None:
+            contradictions_mod = importlib.import_module("sync_pipeline.contradictions")
+            finder = finder or contradictions_mod.find_contradictions
+            claim_factory = claim_factory or contradictions_mod.Claim
+
+        claims = [
+            claim_factory(
+                id=row["id"],
+                statement=row["statement"],
+                scope=row["scope"],
+                status=row["status"],
+            )
+            for row in self.list_claims(scope=scope)
+        ]
+        return finder(claims, threshold=threshold)

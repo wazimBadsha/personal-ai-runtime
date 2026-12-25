@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -13,10 +18,20 @@ class EdgeConfig:
 
 
 class LoopbackEdge:
-    def __init__(self, config: EdgeConfig | None = None):
+    def __init__(
+        self,
+        config: EdgeConfig | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self.config = config or EdgeConfig()
         if not self._is_loopback(self.config.bind_host):
             raise ValueError("public bind requires an external edge gateway; bind_host must be loopback")
+        if self.config.rate_limit_per_minute < 1:
+            raise ValueError("rate_limit_per_minute must be positive")
+        self._clock = clock
+        self._rate_lock = threading.Lock()
+        self._request_times: deque[float] = deque()
 
     @staticmethod
     def _is_loopback(host: str) -> bool:
@@ -30,12 +45,22 @@ class LoopbackEdge:
             return False
         if not authorization or not authorization.startswith("Bearer "):
             return False
-        import hashlib
         supplied = hashlib.sha256(authorization[7:].encode()).hexdigest()
         return hmac.compare_digest(supplied, self.config.bearer_token_sha256)
+
+    def _check_rate_limit(self) -> None:
+        now = self._clock()
+        window_start = now - 60.0
+        with self._rate_lock:
+            while self._request_times and self._request_times[0] <= window_start:
+                self._request_times.popleft()
+            if len(self._request_times) >= self.config.rate_limit_per_minute:
+                raise PermissionError("rate limit exceeded")
+            self._request_times.append(now)
 
     def guard(self, host: str, authorization: str | None) -> None:
         if not self._is_loopback(host):
             raise PermissionError("remote exposure is prohibited at the runtime loopback boundary")
         if not self.authorize(authorization):
             raise PermissionError("missing or invalid bearer token")
+        self._check_rate_limit()
